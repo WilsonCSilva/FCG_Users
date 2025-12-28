@@ -1,0 +1,43 @@
+# ============================================
+# HPA - Horizontal Pod Autoscaler
+# ============================================
+
+# HPA para FCG Users Application
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fcg-users-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fcg-users-deployment
+  minReplicas: 1
+  maxReplicas: 2
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 75
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 75
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300  # Aguarda 5min antes de reduzir
+      policies:
+      - type: Percent
+        value: 100  # Remove todos os pods extras rapidamente
+        periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 60  # Aguarda 1min antes de adicionar (mais conservador)
+      policies:
+      - type: Pods
+        value: 1  # Adiciona apenas 1 pod por vez
+        periodSeconds: 60
+      selectPolicy: Min  # Usa a política MENOS agressiva (economiza)

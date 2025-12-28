@@ -1,0 +1,268 @@
+trigger:
+  branches:
+    include:
+      - '*'
+
+variables:
+  buildConfiguration: 'Release'
+  buildPlatform: 'Any CPU'
+  solution: 'FCG_Users.slnx'
+  project: 'FCG_Users/FCG_Users.csproj'
+  
+  # Variáveis de Configuração do ECR - US-EAST-1
+  awsAccountId: '725753017531'
+  ecrRegion: 'us-east-1'
+  ecrRepository: 'fcgusers'
+  ecrRegistryUrl: '$(awsAccountId).dkr.ecr.$(ecrRegion).amazonaws.com'
+
+  # Variáveis Docker
+  imageRepository: 'fcgusers'
+  dockerfilePath: '$(Build.SourcesDirectory)/FCG_Users/Dockerfile'
+  tag: '$(Build.BuildId)'
+  vmImageName: 'ubuntu-latest'
+  
+  # Variáveis do EKS com Spot Instances
+  eksClusterName: 'eks-fcgusers'
+  nodeGroupName: 'fcg-spot-nodes'
+  nodeType: 't3a.small'
+  minNodes: '1'
+  maxNodes: '3'
+  desiredNodes: '2'
+
+stages:
+# ===============================
+# STAGE 1 CI - BUILD
+# ===============================
+- stage: Build
+  displayName: 'Build and Test .NET 9 App'
+  jobs:
+  - job: Build
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    - task: UseDotNet@2
+      displayName: 'Instalar .NET 9 SDK'
+      inputs:
+        packageType: 'sdk'
+        version: '9.0.x'
+
+    - task: DotNetCoreCLI@2
+      displayName: 'Restore'
+      inputs:
+        command: restore
+        projects: '**/*.slnx'
+
+    - task: DotNetCoreCLI@2
+      displayName: 'Build'
+      inputs:
+        command: build
+        projects: '$(project)'
+        arguments: '--configuration $(buildConfiguration)'
+
+    - task: DotNetCoreCLI@2
+      displayName: 'Publish'
+      inputs:
+        command: publish
+        projects: '$(project)'
+        arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)/publish'
+        zipAfterPublish: true
+
+    - publish: '$(Build.ArtifactStagingDirectory)/publish'
+      artifact: drop
+
+# ===============================
+# STAGE 2 - INFRAESTRUTURA AWS
+# ===============================
+- stage: Infrastructure
+  displayName: 'Provisionar Infraestrutura AWS'
+  dependsOn: Build
+  jobs:
+  - job: ProvisionAWS
+    pool:
+      vmImage: $(vmImageName)
+    variables:
+      - group: aws_id_key
+    steps:
+    - script: |
+        echo "=== Verificando identidade AWS ==="
+        aws sts get-caller-identity
+        
+        echo ""
+        echo "=== Criando/Verificando Bucket S3 ==="
+        export AWS_DEFAULT_REGION="$(ecrRegion)"
+        if aws s3api head-bucket --bucket aws-fiap-fcg-users --region $(ecrRegion) 2>/dev/null; then
+          echo "✓ Bucket já existe"
+        else
+          aws s3api create-bucket --bucket aws-fiap-fcg-users --region $(ecrRegion)
+          echo "✓ Bucket criado"
+        fi
+        
+        echo ""
+        echo "=== Criando/Verificando Repositório ECR ==="
+        if aws ecr describe-repositories --repository-names $(ecrRepository) --region $(ecrRegion) 2>/dev/null; then
+          echo "✓ Repositório ECR já existe"
+        else
+          aws ecr create-repository --repository-name $(ecrRepository) --region $(ecrRegion)
+          echo "✓ Repositório ECR criado"
+        fi
+        
+        echo ""
+        echo "=== Criando/Verificando Fila SQS ==="
+        # Nome único para a sua fila
+        export QUEUE_NAME="fcg-users-queue"
+        
+        # Verifica se a fila existe. Se não, cria uma fila Standard.
+        if ! aws sqs get-queue-url --queue-name $QUEUE_NAME --region $(ecrRegion) 2>/dev/null; then
+          echo "⚠ Fila SQS não encontrada. Criando..."
+          aws sqs create-queue --queue-name $QUEUE_NAME --region $(ecrRegion)
+        else
+          echo "✓ Fila SQS '$QUEUE_NAME' já existe."
+        fi
+
+        echo ""
+        echo "=== Verificando Cluster EKS ==="
+        if aws eks describe-cluster --name $(eksClusterName) --region $(ecrRegion) 2>/dev/null; then
+          echo "✓ Cluster EKS já existe"
+        else
+          echo "⚠ Cluster EKS não encontrado. Criando com eksctl..."
+          
+          # Instalar eksctl se necessário
+          if ! command -v eksctl &> /dev/null; then
+            curl --silent --location "https://github.com/weaveworks/eksctl/releases/latest/download/eksctl_$(uname -s)_amd64.tar.gz" | tar xz -C /tmp
+            sudo mv /tmp/eksctl /usr/local/bin
+          fi
+          
+          # Criar cluster com Spot Instances
+          eksctl create cluster \
+            --name $(eksClusterName) \
+            --region $(ecrRegion) \
+            --nodegroup-name $(nodeGroupName) \
+            --node-type $(nodeType) \
+            --nodes $(desiredNodes) \
+            --nodes-min $(minNodes) \
+            --nodes-max $(maxNodes) \
+            --spot \
+            --instance-types $(nodeType),t3.small \
+            --managed
+          
+          echo "✓ Cluster EKS criado com Spot Instances"
+        fi
+      displayName: 'Provisionar Infraestrutura AWS'
+      env:
+        AWS_ACCESS_KEY_ID: $(aws_id)
+        AWS_SECRET_ACCESS_KEY: $(aws_key)
+        AWS_DEFAULT_REGION: $(ecrRegion)
+
+# ===============================
+# STAGE 3 CD - DOCKER
+# ===============================
+- stage: Docker
+  displayName: 'Build e Push Docker para ECR'
+  dependsOn: Infrastructure
+  jobs:
+  - job: Docker
+    pool:
+      vmImage: $(vmImageName)
+    variables:
+      - group: aws_id_key 
+    steps:
+    - download: current
+      artifact: drop
+        
+    - script: |
+        echo "=== Login no ECR ==="
+        aws ecr get-login-password --region $(ecrRegion) | \
+        docker login --username AWS --password-stdin $(ecrRegistryUrl)
+      displayName: 'Login no ECR'
+      env:
+        AWS_ACCESS_KEY_ID: $(aws_id)
+        AWS_SECRET_ACCESS_KEY: $(aws_key)
+
+    - task: Docker@2
+      displayName: 'Build e Tag da Imagem'
+      inputs:
+        command: build
+        repository: $(ecrRegistryUrl)/$(ecrRepository)
+        dockerfile: $(dockerfilePath)
+        tags: |
+          latest
+          $(tag)
+
+    - task: Docker@2
+      displayName: 'Push para ECR'
+      inputs:
+        command: push
+        repository: $(ecrRegistryUrl)/$(ecrRepository)
+        tags: |
+          latest
+          $(tag)
+
+# ========================================
+# STAGE 4 CD - DEPLOY TO EKS
+# ========================================
+- stage: Deploy
+  displayName: 'Deploy para EKS com Spot Instances'
+  dependsOn: Docker
+  condition: succeeded()
+  jobs:
+  - job: DeployToKubernetes
+    pool:
+      vmImage: 'ubuntu-latest'
+    variables:
+      - group: aws_id_key 
+    steps:
+    - checkout: self
+
+    - script: |
+        echo "=== Verificando identidade AWS ==="
+        aws sts get-caller-identity
+
+        echo ""
+        echo "=== Configurando Kubeconfig ==="
+        aws eks update-kubeconfig --name $(eksClusterName) --region $(ecrRegion)
+
+        echo ""
+        echo "=== Capturando URL da Fila SQS ==="
+        # Buscamos a URL real para injetar no ConfigMap
+        SQS_URL=$(aws sqs get-queue-url --queue-name fcg-users-queue --query 'QueueUrl' --output text --region $(ecrRegion))
+        echo "Fila encontrada: $SQS_URL"
+
+        echo ""
+        echo "=== Verificando Nodes do Cluster ==="
+        kubectl get nodes -o wide
+        echo ""
+        kubectl get nodes -o json | jq '.items[] | {name: .metadata.name, instanceType: .metadata.labels["node.kubernetes.io/instance-type"], lifecycle: .metadata.labels["eks.amazonaws.com/capacityType"]}'
+
+        echo ""
+        echo "=== Atualizando manifestos K8s ==="
+        # Substitui a tag da imagem
+        sed -i "s|__IMAGE_TAG__|$(tag)|g" k8s/deployment.yml
+        # Substitui a URL do SQS (usamos '|' como separador porque a URL tem '/')
+        sed -i "s|__SQS_QUEUE_URL__|$SQS_URL|g" k8s/secrets-configmaps.yml
+
+        echo ""
+        echo "=== Aplicando manifesto ao cluster ==="
+        kubectl apply -f k8s/secrets-configmaps.yml
+        kubectl apply -f k8s/deployment.yml
+        kubectl apply -f k8s/hpa.yml
+
+        echo ""
+        echo "=== Status do HPA ==="
+        kubectl get hpa
+
+        echo ""
+        echo "=== Aguardando conclusão do deploy ==="
+        kubectl rollout status deployment/fcg-users-deployment --timeout=120s
+        
+        echo ""
+        echo "=== Status dos Pods ==="
+        kubectl get pods -l app=fcg-users -o wide
+        
+        echo ""
+        echo "=== Informações do Service ==="
+        kubectl get service fcg-users-service
+      displayName: 'Deploy no EKS com Injeção de SQS'
+      env:
+        AWS_ACCESS_KEY_ID: $(aws_id)
+        AWS_SECRET_ACCESS_KEY: $(aws_key)
+        AWS_DEFAULT_REGION: $(ecrRegion)

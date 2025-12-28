@@ -1,0 +1,42 @@
+version: '3.8'
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: fcg-user-sqlserver
+    ports:
+      - "1402:1433"
+    environment:
+      - SA_PASSWORD=qwe123!@#A
+      - ACCEPT_EULA=Y
+      - MSSQL_PID=Express
+    volumes:
+      - sqlvolume:/var/opt/mssql
+    networks:
+      - fcg-network
+    restart: unless-stopped
+
+  fcg-api:
+    build: .
+    container_name: fcg-user-api
+    ports:
+      - "8082:80"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:80
+      - ConnectionStrings__connectionString=Server=sqlserver,1433;Database=FCG_User;User Id=sa;Password=qwe123!@#A;TrustServerCertificate=True;Encrypt=False;
+    networks:
+      - fcg-network
+    depends_on:
+      - sqlserver
+    restart: unless-stopped
+
+networks:
+  fcg-network:
+    driver: bridge
+
+volumes:
+  sqlvolume:
+    driver: local
+  esdata:
+    driver: local
